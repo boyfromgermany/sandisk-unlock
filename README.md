@@ -1,4 +1,4 @@
-# SanDisk Extreme 4TB (`SN730E`) & ASM2362 Speed Unlock Guide
+# SanDisk Extreme 4TB (`SN730E``SN850XE`) & ASM2362 Speed Unlock Guide
 
 Technical notes and scripts for fixing the ~140–200 MB/s write bottleneck on **2022 SanDisk Extreme 4TB Portable SSDs** (`SDSSDE61-4T00`, USB ID `0781:55ae`) — both when **shucked into a motherboard M.2 slot** and when **restoring an ASM2362 enclosure** that was flashed with generic ASMedia firmware.
 
