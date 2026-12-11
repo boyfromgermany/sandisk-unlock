@@ -2,16 +2,22 @@
 
 Technical notes and scripts for fixing the ~140–200 MB/s write bottleneck on **2022 SanDisk Extreme 4TB Portable SSDs** (`SDSSDE61-4T00`, USB ID `0781:55ae`) — both when **shucked into a motherboard M.2 slot** and when **restoring an ASM2362 enclosure** that was flashed with generic ASMedia firmware.
 
+Also applicable to on **2022+ SanDisk Extreme 4TB Portable SSDs** (`SDSSDE61-4T00`, USB ID `0781:55ae`) based on SN850XE
+
 > **Disclaimer:** Use at your own risk. Back up your data before flashing bridge firmware or sending vendor-specific NVMe commands. No proprietary SanDisk/ASMedia firmware binaries are included in this repository.
 
 ---
 
 ## Hardware Architecture
-
+### v1
 - **USB-to-NVMe Bridge:** ASMedia `ASM2362` (USB 3.2 Gen 2, 10 Gbps, 8051 MCU + 64 KB SPI NOR flash)
 - **Internal M.2 NVMe SSD:** Western Digital `SN730E` 4TB (firmware `11E25100`, PCIe Gen3 x4, DRAM + 3D TLC, OEM sibling of WD Black SN750 / PC SN730)
 - **Stock Bridge Firmware:** `181206_81_E3_7F` (SanDisk/WD custom branch with WD SES / Virtual CD / `TWDTCG`)
 
+### v2
+- **USB-to-NVMe Bridge:** ASMedia `ASM2362` (USB 3.2 Gen 2, 10 Gbps, 8051 MCU + 64 KB SPI NOR flash)
+- **Internal M.2 NVMe SSD:** Western Digital `SE850XE` 4TB (firmware `624131EX`, PCIe Gen4 x4, DRAM + 3D TLC, OEM sibling of WD Black SN850X)
+- **Stock Bridge Firmware:** `181206_81_E8_85` (SanDisk/WD custom branch with WD SES / Virtual CD / `TWDTCG`)
 ---
 
 ## Root Cause: Why Both Shucking and Generic Bridge Firmware Are Slow
