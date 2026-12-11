@@ -1,130 +1,312 @@
-# SanDisk Extreme 4TB (`SN730E``SN850XE`) & ASM2362 Speed Unlock Guide
+# SanDisk Extreme Portable SSD V2 (4TB) — SN730E, SN850XE & ASM2362
 
-Technical notes and scripts for fixing the ~140–200 MB/s write bottleneck on **2022 SanDisk Extreme 4TB Portable SSDs** (`SDSSDE61-4T00`, USB ID `0781:55ae`) — both when **shucked into a motherboard M.2 slot** and when **restoring an ASM2362 enclosure** that was flashed with generic ASMedia firmware.
+Research notes and Linux procedures for the 4TB SanDisk Extreme Portable SSD V2 (`SDSSDE61-4T00`, USB ID `0781:55ae`). This document combines the original SN730E/ASM2362 investigation with additional findings from a SanDisk enclosure using the newer `E8_85` bridge firmware and a directly tested WD_BLACK SN850XE.
 
-Also applicable to on **2022+ SanDisk Extreme 4TB Portable SSDs** (`SDSSDE61-4T00`, USB ID `0781:55ae`) based on SN850XE
+The two SSD/firmware combinations are related, but their results should not be assumed to be interchangeable:
 
-> **Disclaimer:** Use at your own risk. Back up your data before flashing bridge firmware or sending vendor-specific NVMe commands. No proprietary SanDisk/ASMedia firmware binaries are included in this repository.
+- **SN730E / bridge firmware `181206_81_E3_7F`:** original research into the ASM2362 firmware's power-budget selection and WD-specific NVMe commands.
+- **SN850XE / bridge firmware `181206_81_E8_85`:** additional analysis of the updater's power-configuration resources and direct NVMe tests on the SN850XE.
 
----
-
-## Hardware Architecture
-### v1
-- **USB-to-NVMe Bridge:** ASMedia `ASM2362` (USB 3.2 Gen 2, 10 Gbps, 8051 MCU + 64 KB SPI NOR flash)
-- **Internal M.2 NVMe SSD:** Western Digital `SN730E` 4TB (firmware `11E25100`, PCIe Gen3 x4, DRAM + 3D TLC, OEM sibling of WD Black SN750 / PC SN730)
-- **Stock Bridge Firmware:** `181206_81_E3_7F` (SanDisk/WD custom branch with WD SES / Virtual CD / `TWDTCG`)
-
-### v2
-- **USB-to-NVMe Bridge:** ASMedia `ASM2362` (USB 3.2 Gen 2, 10 Gbps, 8051 MCU + 64 KB SPI NOR flash)
-- **Internal M.2 NVMe SSD:** Western Digital `SE850XE` 4TB (firmware `624131EX`, PCIe Gen4 x4, DRAM + 3D TLC, OEM sibling of WD Black SN850X)
-- **Stock Bridge Firmware:** `181206_81_E8_85` (SanDisk/WD custom branch with WD SES / Virtual CD / `TWDTCG`)
----
-
-## Root Cause: Why Both Shucking and Generic Bridge Firmware Are Slow
-
-Disassembling the stock SanDisk ASM2362 firmware (`181206_81_E3_7F`) and comparing it against generic ASMedia firmware (`210527_81_00_00`) revealed why the `SN730E` throttles outside its stock shell:
-
-1. **Both firmwares send the exact same standard NVMe `Set Features` (`0x09`) commands** on init (`FID 0x07` Num Queues, `FID 0x08` Int Coalescing, `FID 0x01` Arbitration, `FID 0x06` Volatile Write Cache = 1, `FID 0x02` Power State = PS0).
-2. **However, the `SN730E` (`11E25100`) boots into a low-power USB 2.0 throttle (~140–200 MB/s sequential writes)** by default so it won't brown out a 500 mA USB 2.0 port.
-3. **Only SanDisk's stock ASM2362 firmware unlocks it:** On boot, `181206_81_E3_7F` loads a power-budget table into XRAM `0x031D` (gated by `0x0BC7`), checks USB speed and USB-C current (`0x90E5`), and sends **two WD vendor-specific NVMe Admin commands** (`0xFD` and `0xFE`) to raise the drive's power/bandwidth budget:
-
-| Mode | Table Bytes (`0x031D`) | `CDW10` (`param1`) | `CDW11` (`param2`) | Meaning |
-| :--- | :--- | :---: | :---: | :--- |
-| **Mode 0** (USB 2.0) | `00 01 00` / `00 02 00` | `0x01` / `0x02` | `0x00` / `0x00` | Default boot state (~140–200 MB/s writes) |
-| **Mode 1** (USB 3.x 1.5A) | `01 01 14` / `01 02 10` | `0x01` / `0x02` | `0x14` (20) / `0x10` (16) | Medium USB 3.x budget |
-| **Mode 2** (USB-C 3.0A) | `02 01 22` / `02 02 18` | `0x01` / `0x02` | `0x22` (34) / `0x18` (24) | Full 10 Gbps USB-C speed (~1,050 MB/s) |
-
-The disabled (`0xFF`) entries following Mode 2 in `0x031D` also list higher power-budget tiers scaling up to `0x80` / `0x36` (128 / 54) for full PCIe Gen3 x4 / higher-power operation:
-
-| Tier | `CDW10=0x01` (`CDW11`) | `CDW10=0x02` (`CDW11`) |
-| :--- | :---: | :---: |
-| `mode2` (stock USB-C 3A) | `0x22` (34) | `0x18` (24) |
-| `mid` | `0x40` (64) | `0x1c` (28) |
-| `high` | `0x60` (96) | `0x29` (41) |
-| `max` (highest table entry) | `0x80` (128) | `0x36` (54) |
+> **Disclaimer:** Use at your own risk. Back up important data before sending vendor-specific NVMe commands or flashing bridge firmware. The `0xFD` and `0xFE` commands described here are vendor-specific, not standard NVMe power-management commands. No proprietary SanDisk or ASMedia firmware binaries are included.
 
 ---
 
-## Method 1: Unlocking a Shucked `SN730E` in a Motherboard M.2 Slot (Linux)
+## Hardware architecture
 
-> **Thermal note:** Use an M.2 heatsink + thermal pad if running above `mode2` — at full 6 W (PS0), the bare `SN730E` will thermally throttle at 84 °C.
+### V1 — SN730E
 
-Requires `nvme-cli`. Replace `/dev/nvmeX` with your `SN730E` controller (e.g. `/dev/nvme2`):
+| Component | Details |
+|---|---|
+| Product | SanDisk Extreme Portable SSD V2, 4TB |
+| Product number | `SDSSDE61-4T00` |
+| USB VID:PID | `0781:55ae` |
+| USB-to-NVMe bridge | ASMedia `ASM2362` |
+| Internal SSD | Western Digital `SN730E`, 4TB |
+| SSD firmware | `11E25100` |
+| Stock bridge firmware | `181206_81_E3_7F` |
+| USB interface | USB 3.2 Gen 2, 10 Gbps |
 
-```bash
-# Ensure Power State 0 (6.00W) and Volatile Write Cache are enabled
-sudo nvme set-feature /dev/nvmeX -f 0x02 -v 0
-sudo nvme set-feature /dev/nvmeX -f 0x06 -v 1
+### V2 — SN850XE
 
-# Unlock (Mode 2: 0x22 / 0x18 — or use 0x80 / 0x36 for max table tier)
-sudo nvme admin-passthru /dev/nvmeX --opcode=0xfd --cdw10=0x01 --cdw11=0x22
-sudo nvme admin-passthru /dev/nvmeX --opcode=0xfe --cdw10=0x01 --cdw11=0x00
-sudo nvme admin-passthru /dev/nvmeX --opcode=0xfd --cdw10=0x02 --cdw11=0x18
-sudo nvme admin-passthru /dev/nvmeX --opcode=0xfe --cdw10=0x02 --cdw11=0x00
+| Component | Details |
+|---|---|
+| Product | SanDisk Extreme Portable SSD V2, 4TB |
+| Product number | `SDSSDE61-4T00` |
+| USB VID:PID | `0781:55ae` |
+| USB-to-NVMe bridge | ASMedia `ASM2362` |
+| Internal SSD | WD_BLACK `SN850XE`, 4TB |
+| SSD firmware | `624131EX` |
+| Stock bridge firmware | `181206_81_E8_85` |
+| USB interface | USB 3.2 Gen 2, 10 Gbps |
+
+The ASM2362 identification on the V2 board was physically confirmed. The enclosure reported the SanDisk vendor/product identification and SCSI product revision `8055`. The latter is a SCSI product revision, not the bridge firmware version.
+
+---
+
+## 1. Original SN730E research — power-profile mechanism
+
+The original investigation compared SanDisk's stock ASM2362 firmware (`181206_81_E3_7F`) with generic ASMedia firmware (`210527_81_00_00`). The stock firmware contains additional logic for selecting power-budget values and sending WD-specific NVMe Admin commands to the attached SSD.
+
+According to the original firmware analysis, the relevant sequence is:
+
+1. The bridge initializes the NVMe controller and sends standard NVMe configuration commands.
+2. It selects a power-budget configuration based on USB connection conditions.
+3. It loads the selected values into ASM2362 XRAM, including the table at `0x031D`.
+4. It sends vendor-specific NVMe Admin commands `0xFD` and `0xFE` to the SSD.
+
+The original analysis identifies related logic involving XRAM address `0x0BC7` and USB-speed/current checks around `0x90E5`.
+
+### SN730E modes reported by the original analysis
+
+| Mode | `CDW11` for `CDW10=0x01` | `CDW11` for `CDW10=0x02` | Description reported in the original research |
+|---|---:|---:|---|
+| Mode 0 | `0x00` | `0x00` | USB 2.0 / low-power state |
+| Mode 1 | `0x14` | `0x10` | USB 3.x, intermediate budget |
+| Mode 2 | `0x22` | `0x18` | USB-C, higher power budget |
+
+The original investigation also identified higher values in disabled or special table entries:
+
+| Candidate tier | `CDW11` for `CDW10=0x01` | `CDW11` for `CDW10=0x02` |
+|---|---:|---:|
+| Mid | `0x40` | `0x1C` |
+| High | `0x60` | `0x29` |
+| Max | `0x80` | `0x36` |
+
+These values provided useful leads for the later SN850XE tests. Their presence in the SN730E firmware analysis does not prove that they are selectable profiles, or have identical effects, on every WD SSD.
+
+---
+
+## 2. Additional findings — SN850XE and bridge firmware `E8_85`
+
+The SN850XE enclosure uses the newer ASM2362 firmware branch:
+
+```text
+181206_81_E8_85
 ```
 
-Or use the included helper script (verifies the model is `SN730E` first):
+The version was identified from the SanDisk enclosure. The following files were extracted and inspected:
+
+| File | Size | Finding |
+|---|---:|---|
+| `asm2362_config.bin` | 128 bytes | SanDisk bridge configuration data |
+| `asm2362_ver.bin` | 6 bytes | Version bytes: `18 12 06 81 E8 85` |
+| `AS_PCIE_181206_81_E8_85.bin` | 65,368 bytes | Firmware payload |
+| `asm2362_flash_128k.bin` | 131,072 bytes | 128 KiB flash dump |
+
+The firmware payload was found inside the flash dump at offset `0x82`; the configuration block is at offset `0x00`.
+
+### Updater and DLL observations
+
+The SanDisk updater contains references to the ASM2362 power-configuration interface, including:
+
+- `SCSI2362_FactoryConfigure_PowerConfigRead`
+- `SCSI2362_FactoryConfigure_PowerConfigWrite`
+- `PowerConfiguration.cfg`
+- `AsmtUSBLib_NVME_SpeedMode`
+
+These names indicate that the updater/DLL includes power-configuration and NVMe speed-mode functionality. They do not, by themselves, document the complete command semantics or prove how the E8_85 bridge applies a particular setting to an attached SSD.
+
+### Power configuration A
+
+The updater contains a configuration matching the VPD `0xF0` data read from the ASM2362 adapter. Its explicit numbered entries are:
+
+| Profile ID | `CDW11` for `CDW10=0x01` | `CDW11` for `CDW10=0x02` |
+|---|---:|---:|
+| 0 | `0x05` | `0x00` |
+| 1 | `0x10` | `0x0B` |
+| 2 | `0x14` | `0x0F` |
+
+The same configuration also contains entries using selector `0xFF`, including these value pairs:
+
+| First value | Second value |
+|---:|---:|
+| `0x40` | `0x1C` |
+| `0x60` | `0x29` |
+| `0x80` | `0x36` |
+
+These values overlap with the higher tiers identified in the original SN730E research.
+
+**Important:** The `0xFF` entries must not automatically be interpreted as additional numbered profiles. Their exact meaning in the E8_85 implementation has not been fully reverse-engineered. The values were treated as test candidates, not as confirmed official SN850XE modes.
+
+### Power configuration B
+
+A second configuration resource was also found in the updater:
+
+| Profile ID | First parameter | Second parameter |
+|---|---:|---:|
+| 0 | `0x05` | `0x00` |
+| 1 | `0x0C` | `0x05` |
+| 2 | `0x1E` | `0x19` |
+| 3 | `0x1E` | `0x19` |
+| 4 | `0x29` | `0x1C` |
+
+The available evidence does not establish that configuration B is used by the E8_85 enclosure.
+
+### VPD read and limitation
+
+The bridge's VPD page `0xF0` was read using `sg3_utils`:
 
 ```bash
-sudo ./scripts/unlock_sn730e.sh /dev/nvmeX mode2   # or: mid | high | max
+sg_vpd --page=0xf0 --hex /dev/sg2
 ```
 
-### Persisting Across Reboots
+The returned data matched configuration A.
 
-Because `0xFD`/`0xFE` is volatile (resets on power cycle), install `scripts/unlock_sn730e.sh` to `/usr/local/sbin/unlock_sn730e.sh` and copy `udev/99-wd-sn730e-unlock.rules` to `/etc/udev/rules.d/`.
+---
 
-### Optional: 4K Native LBAs (Wipes Data)
+## 3. Direct NVMe testing — SN850XE
 
-The `SN730E` reports `4096`-byte LBAs as higher relative performance (`Rel_Perf = 1`) than `512`-byte (`Rel_Perf = 2`). On an empty drive:
+The SN850XE was tested directly through its PCIe interface, without the ASM2362 enclosure. 
+
+| Property | Test system |
+|---|---|
+| NVMe controller | `/dev/nvme1` |
+| Namespace | `/dev/nvme1n1` |
+| Model | WD_BLACK SN850XE 4000GB |
+| SSD firmware | `624131EX` |
+| PCIe link | 8 GT/s x4 (PCIe Gen 3 x4) |
+
+The commands below were sent directly to the NVMe controller. They were not sent through the USB bridge.
+
+### Command sequence
+
+For each candidate pair, the same four-command sequence was used. `FIRST` and `SECOND` represent the two candidate values:
 
 ```bash
-sudo nvme format /dev/nvmeXn1 -l 1
+nvme admin-passthru /dev/nvme1 --opcode=0xfd --cdw10=0x01 --cdw11=FIRST
+nvme admin-passthru /dev/nvme1 --opcode=0xfe --cdw10=0x01 --cdw11=0x00
+
+nvme admin-passthru /dev/nvme1 --opcode=0xfd --cdw10=0x02 --cdw11=SECOND
+nvme admin-passthru /dev/nvme1 --opcode=0xfe --cdw10=0x02 --cdw11=0x00
+```
+
+These are WD-specific vendor commands, not standard NVMe power-state commands. 
+Their exact semantics are not documented here. Use the correct controller path for the target system; do not blindly apply them to unrelated NVMe devices.
+
+### Explicit configuration A profile tests
+
+The three numbered configuration A profiles were tested directly on the SN850XE:
+
+| Profile ID | Parameter pair | Sequential read |
+|---|---|---:|
+| Stock | `??` | ~300 MiB/s |
+| 0 | `0x05 / 0x00` | ~60 MB/s |
+| 1 | `0x10 / 0x0B` | 2,854 MiB/s (~2,993 MB/s) |
+| 2 | `0x14 / 0x0F` | 3,226 MiB/s (~3,383 MB/s) |
+
+
+### Additional candidate tests
+
+The higher values found in the E8_85 configuration and in the original SN730E research were also tested directly on the SN850XE:
+
+| Candidate | Parameter pair | Sequential read result |
+|---|---|---:|
+| 3 | `0x40 / 0x1C` | ~3,500 MiB/s |
+| 4 | `0x60 / 0x29` | ~3,500 MiB/s |
+
+### Benchmark notes
+- Testing was performed over PCIe Gen 3 x4, not over the ASM2362 USB connection.
+- No controlled power-consumption or temperature comparison was recorded.
+- The results do not establish whether higher parameter values increase SSD power consumption or temperature.
+
+The practical result is that profile 1 already provides substantial throughput, while profile 2 and the two additional candidates approach the throughput limit observed on this test platform.
+
+### Example commands
+
+**Configuration A, profile 1 (`0x10 / 0x0B`):**
+
+```bash
+sudo nvme admin-passthru /dev/nvme1 --opcode=0xfd --cdw10=0x01 --cdw11=0x10
+sudo nvme admin-passthru /dev/nvme1 --opcode=0xfe --cdw10=0x01 --cdw11=0x00
+sudo nvme admin-passthru /dev/nvme1 --opcode=0xfd --cdw10=0x02 --cdw11=0x0B
+sudo nvme admin-passthru /dev/nvme1 --opcode=0xfe --cdw10=0x02 --cdw11=0x00
 ```
 
 ---
 
-## Method 2: Dumping & Restoring Stock SanDisk ASM2362 Bridge Firmware
+## 4. Dumping and restoring stock SanDisk ASM2362 firmware
 
-If you previously flashed a SanDisk Extreme ASM2362 enclosure with generic ASMedia firmware and still have **one stock enclosure**, you can dump the stock firmware **read-only over USB on Linux** without opening the case.
+This section describes the bridge recovery workflow. If a SanDisk Extreme ASM2362 enclosure was previously flashed with generic ASMedia firmware and a stock enclosure is available, the original bridge firmware may be dumped over USB on Linux.
 
-### 1. Dump from the Stock Enclosure (Linux)
+### Dump from a stock enclosure
 
-Requires `sg3_utils` (`sg_raw`) and `python3`:
+Requirements:
+
+- Linux
+- `sg3_utils` (including `sg_raw`)
+- Python 3
+
+Run:
 
 ```bash
 sudo ./scripts/dump_asm2362.sh /dev/sdX
 ```
 
-This performs strictly read-only ASMedia vendor SCSI reads:
-- `0xE0`: Reads the 128-byte config block (`0x00..0x7F`)
-- `0xE2`: Reads the 128 KB SPI flash (`0x0000..0x1FFFF`; firmware uses the first 64 KB)
-- `0xE4`: Reads the 6-byte live firmware version from XRAM `0x07F0` (e.g. `181206_81_E3_7F`)
-- Strips the 130-byte SPI header (`0x00..0x81`) and trailing `5A <checksum>` footer to produce an **ASMedia MPTool-ready `.bin`** named `AS_PCIE_<VERSION>.bin` (and verifies the 8-bit firmware checksum).
+The script performs read-only ASMedia vendor SCSI reads:
 
-### 2. Flash onto the Slow Enclosure (Windows)
+| Command | Purpose |
+|---|---|
+| `0xE0` | Reads the 128-byte configuration block (`0x00`–`0x7F`) |
+| `0xE2` | Reads the 128 KiB SPI flash (`0x0000`–`0x1FFFF`) |
+| `0xE4` | Reads the six-byte live firmware version from XRAM |
 
-1. Open **ASMedia ASM2360/ASM2362 MPTool** (e.g. `2360MPTool_v1.1.0.29`) **as Administrator**.
-2. Click the padlock icon and unlock with password **`asmedia`**.
-3. Select the extracted `AS_PCIE_181206_81_E3_7F.bin` file.
-4. Set the SanDisk config fields:
-   - **VID:** `0781` | **PID:** `55AE`
-   - **Vendor:** `SanDisk` | **Product:** `SanDisk Extreme 55AE` | **SCSI Product:** `Extreme 55AE`
-5. Click **Start**, wait for **PASS**, then unplug and replug.
+The extraction process removes the SPI header and trailing checksum data to produce an MPTool-ready firmware payload. The firmware version is identified from the six-byte version field, for example:
 
-### Important Caveat: 256 MB Reserved Area & GPT Partition Tables
+```text
+18 12 06 81 E8 85
+```
 
-SanDisk's stock firmware reserves ~256 MB at the end of the drive for its WD Virtual CD / SES area (`4,000,518,533,120` bytes instead of the full `4,000,787,030,016` bytes exposed by generic firmware).
+### Flash onto the enclosure
 
-If a drive was partitioned while running generic firmware and its last partition extends into that final 256 MB, Windows may show it as **"Unallocated"** after restoring SanDisk firmware even though the data is intact. **Do not initialize or format it** if you need the data:
-- Temporarily place the internal `SN730E` M.2 drive into a motherboard M.2 slot (or generic USB-NVMe adapter) to expose the full capacity, back up your files (or shrink the last partition by 512 MB), then return it to the SanDisk shell and run `sudo sgdisk -e /dev/sdX` on Linux to update the GPT `LastUsableLBA`.
+On Windows:
+
+1. Open a compatible ASMedia ASM2360/ASM2362 MPTool as Administrator.
+2. Unlock the configuration interface if required.
+3. Select the extracted firmware payload.
+4. Configure the SanDisk identification fields:
+
+   | Setting | Value |
+   |---|---|
+   | VID | `0781` |
+   | PID | `55AE` |
+   | Vendor | `SanDisk` |
+   | Product | `SanDisk Extreme 55AE` |
+   | SCSI Product | `Extreme 55AE` |
+
+5. Start the flash operation and wait for the tool to report success.
+6. Unplug and reconnect the enclosure.
+
+Verify MPTool and firmware compatibility before flashing. Firmware from one ASM2362 enclosure should not be assumed to work with every ASM2362 device.
+
+### Capacity and GPT caveat
+
+The original SanDisk firmware may reserve an area at the end of the drive for virtual CD / SES functionality. The original investigation observed a difference between the capacity exposed under stock SanDisk firmware and generic firmware.
+
+If the final partition extends into an area that becomes reserved after restoring stock firmware, it may appear as unallocated space. **Do not initialize or format the disk if the data needs to be preserved.** Back up important data and verify the actual last usable LBA and partition layout before changing firmware.
 
 ---
 
-## Verified Before & After Results (CrystalDiskMark 9, 10 Gbps USB-C)
+## Results and limitations
 
-| Benchmark | Before (Generic ASM2362 FW) | After (Restored `181206_81_E3_7F`) | Gain |
-| :--- | :---: | :---: | :---: |
-| **SEQ1M Q8T1 Read** | 549.10 MB/s | **1,049.04 MB/s** | **1.9×** |
-| **SEQ1M Q8T1 Write** | 141.16 MB/s | **1,003.33 MB/s** | **7.1×** |
-| **SEQ1M Q1T1 Read** | 318.06 MB/s | **769.31 MB/s** | **2.4×** |
-| **SEQ1M Q1T1 Write** | 198.58 MB/s | **815.25 MB/s** | **4.1×** |
+### Confirmed in the documented tests
+
+- The SanDisk enclosure uses an ASMedia ASM2362 bridge.
+- The newer bridge firmware was identified as `181206_81_E8_85`.
+- The SN850XE was tested directly over PCIe using WD-specific NVMe Admin commands `0xFD` and `0xFE`.
+- The tested SN850XE showed materially different sequential performance across the tested parameter pairs.
+- The additional candidates `40/1C` and `60/29` reached approximately 3,500 MiB/s in the tested setup.
+
+### Not established
+
+- The complete meaning of every `0xFF` configuration entry in E8_85.
+- Whether `0x80 / 0x36` is accepted or useful on the SN850XE.
+- Whether the additional parameter pairs represent power budgets, performance limits or another internal mechanism in this firmware branch.
+- Whether SSD temperature or power consumption changes materially between settings.
+- Whether the settings persist across a power cycle.
+- Whether the original SN850XE inside the enclosure uses the same profile-selection behavior as the directly attached drive.
+
+### Summary
+
+The original SN730E research describes how the ASM2362 firmware selects values and sends WD-specific NVMe commands. The additional SN850XE tests show that the same command opcodes can also influence performance on a directly attached SN850XE using firmware `624131EX`.
+
+On the tested PCIe Gen 3 x4 system, sequential reads measured 2,854 MiB/s with `10/0B`, 3,226 MiB/s with `14/0F`, and approximately 3,500 MiB/s with both `40/1C` and `60/29`. These results are experimental and should be treated as device- and firmware-specific until independently reproduced.
